@@ -1,0 +1,41 @@
+[build-system]
+requires = ["setuptools==80.9.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hdradio-cast"
+version = "0.1.0"
+description = "Receive US FM HD Radio, publish MPEG-TS, and verify diversity delay"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "GPL-3.0-or-later"
+authors = [
+  { name = "Jason Chua" },
+]
+keywords = ["hd-radio", "nrsc-5", "sdr", "rtl-sdr", "mpeg-ts", "diversity-delay"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Environment :: Console",
+  "Intended Audience :: Science/Research",
+  "Operating System :: MacOS",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3",
+  "Topic :: Multimedia :: Sound/Audio",
+]
+dependencies = []
+
+[project.scripts]
+hdradio-cast = "hdradio_cast.cli:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.data-files]
+"share/doc/hdradio-cast" = [
+  "LICENSE",
+  "SECURITY.md",
+  "THIRD_PARTY_NOTICES.md",
+]

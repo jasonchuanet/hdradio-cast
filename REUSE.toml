@@ -1,0 +1,30 @@
+version = 1
+
+[[annotations]]
+path = [
+  ".dockerignore",
+  ".github/**",
+  ".gitignore",
+  "Dockerfile",
+  "Makefile",
+  "README.md",
+  "SECURITY.md",
+  "THIRD_PARTY_NOTICES.md",
+  "docs/**",
+  "examples/**",
+  "pyproject.toml",
+  "src/hdradio_cast/*.py",
+  "tests/*.py",
+]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "2026 Jason Chua"
+SPDX-License-Identifier = "GPL-3.0-or-later"
+
+[[annotations]]
+path = [
+  "patches/README.md",
+  "patches/nrsc5-hap1.patch",
+]
+precedence = "aggregate"
+SPDX-FileCopyrightText = "2026 Jason Chua"
+SPDX-License-Identifier = "GPL-3.0-or-later"

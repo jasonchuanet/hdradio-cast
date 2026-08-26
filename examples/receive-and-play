@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+frequency="${1:?usage: receive-and-play FREQUENCY_MHZ [PROGRAM]}"
+port="${HDRADIO_CAST_PORT:-5000}"
+player_uri="udp://127.0.0.1:${port}?reuse=1&fifo_size=8192&overrun_nonfatal=1"
+sender_uri="udp://127.0.0.1:${port}"
+
+command -v hdradio-cast >/dev/null
+
+hdradio-cast play "${player_uri}" &
+player_pid=$!
+
+cleanup() {
+  if kill -0 "${player_pid}" 2>/dev/null; then
+    kill "${player_pid}" 2>/dev/null || true
+  fi
+}
+trap cleanup EXIT INT TERM
+
+receive_args=(receive "${frequency}" --output "${sender_uri}")
+if [[ $# -ge 2 ]]; then
+  receive_args+=(--program "$2")
+fi
+hdradio-cast "${receive_args[@]}"

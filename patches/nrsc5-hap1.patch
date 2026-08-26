@@ -1,0 +1,921 @@
+diff --git a/include/nrsc5.h b/include/nrsc5.h
+index 513cf9e..35c1563 100644
+--- a/include/nrsc5.h
++++ b/include/nrsc5.h
+@@ -192,6 +192,7 @@ enum
+     NRSC5_EVENT_IMPORTER_INFO,
+     NRSC5_EVENT_LEAP_SECOND_OFFSET,
+     NRSC5_EVENT_LOCAL_TIME,
++    NRSC5_EVENT_ANALOG_AUDIO,
+ };
+ 
+ enum
+@@ -434,7 +435,13 @@ struct nrsc5_event_t
+             unsigned int program;
+             const int16_t *data;
+             size_t count;
++            uint64_t sample_index; /**< first stereo frame on the shared 44.1 kHz playout timeline */
+         } audio;
++        struct {
++            const int16_t *data;
++            size_t count;
++            uint64_t sample_index; /**< first stereo frame on the shared 44.1 kHz playout timeline */
++        } analog_audio;
+         struct {
+             unsigned int program;
+             const char *title;
+@@ -846,6 +853,12 @@ NRSC5_API void nrsc5_set_auto_gain(nrsc5_t *st, int enabled);
+  */
+ NRSC5_API void nrsc5_set_callback(nrsc5_t *st, nrsc5_callback_t callback, void *opaque);
+ 
++/**
++ * Enable the diagnostic analog-FM audio path used for diversity monitoring.
++ * This must be configured while the receiver is stopped.
++ */
++NRSC5_API int nrsc5_set_analog_audio_enabled(nrsc5_t *st, int enabled);
++
+ /**
+  * Push an IQ array of 8-bit unsigned samples into the demodulator.
+  *
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 7108c06..6ad60aa 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -34,6 +34,7 @@ link_directories (
+ 
+ set (LIBRARY_FILES
+     acquire.c
++    analog_fm.c
+     decode.c
+     frame.c
+     here_images.c
+diff --git a/src/input.c b/src/input.c
+index dd39f4f..45907e4 100644
+--- a/src/input.c
++++ b/src/input.c
+@@ -44,7 +44,12 @@ void input_push(input_t *st, const cint16_t* buf, const uint32_t len)
+ 
+     while (consumed < len)
+     {
+-        consumed += acquire_push(&st->acq, buf + consumed, len - consumed);
++        const unsigned int pushed = acquire_push(
++            &st->acq, buf + consumed, len - consumed
++        );
++        if (st->radio->analog_audio_enabled)
++            analog_fm_push(&st->analog_fm, buf + consumed, pushed);
++        consumed += pushed;
+         acquire_process(&st->acq);
+     }
+ }
+@@ -128,6 +133,8 @@ void input_reset(input_t *st)
+     st->offset = 0;
+     st->resample_input_size = st->radio->mode == NRSC5_MODE_FM ? (FFTCP_FM * 2) : (FFTCP_AM * 32);
+ 
++    analog_fm_reset(&st->analog_fm);
++
+     input_set_sync_state(st, SYNC_STATE_NONE);
+     for (int i = 0; i < AM_DECIM_STAGES; i++)
+         firdecim_q15_reset(st->decim[i]);
+@@ -143,6 +150,8 @@ void input_init(input_t *st, nrsc5_t *radio, output_t *output)
+     st->output = output;
+     st->sync_state = SYNC_STATE_NONE;
+ 
++    analog_fm_init(&st->analog_fm);
++
+     for (int i = 0; i < AM_DECIM_STAGES; i++)
+         st->decim[i] = firdecim_q15_create(decim_taps, sizeof(decim_taps) / sizeof(decim_taps[0]));
+ 
+diff --git a/src/input.h b/src/input.h
+index 8b04f01..eceb9b6 100644
+--- a/src/input.h
++++ b/src/input.h
+@@ -6,6 +6,7 @@
+ #include <nrsc5.h>
+ 
+ #include "acquire.h"
++#include "analog_fm.h"
+ #include "decode.h"
+ #include "defines.h"
+ #include "firdecim_q15.h"
+@@ -28,6 +29,8 @@ typedef struct input_t
+     unsigned int offset;
+     unsigned int sync_state;
+ 
++    analog_fm_t analog_fm;
++
+     acquire_t acq;
+     decode_t decode;
+     frame_t frame;
+diff --git a/src/main.c b/src/main.c
+index 9526b35..31669e6 100644
+--- a/src/main.c
++++ b/src/main.c
+@@ -70,6 +70,8 @@ typedef struct {
+     ao_device *dev;
+     FILE *hdc_file;
+     FILE *iq_file;
++    FILE *audio_frames_file;
++    FILE *diversity_frames_file;
+     char *aas_files_path;
+     enum iq_format iq_input_format;
+ 
+@@ -82,6 +84,11 @@ typedef struct {
+     unsigned int audio_packets;
+     unsigned int audio_bytes;
+     unsigned int audio_errors;
++    int diversity_service_known;
++    unsigned int diversity_blend_control;
++    int diversity_digital_gain;
++    unsigned int diversity_common_delay_frames;
++    unsigned int diversity_latency_frames;
+     int done;
+ } state_t;
+ 
+@@ -211,6 +218,119 @@ static void dump_hdc(FILE *fp, const uint8_t *pkt, unsigned int len)
+     fflush(fp);
+ }
+ 
++/*
++ * Versioned framing used by hdradio-cast to carry every decoded program over
++ * one process pipe. Each record starts with:
++ *
++ *   "HAP1", record type, value, 16-bit big-endian sample count
++ *
++ * Audio records (type 1) use value as the zero-based program number and are
++ * followed by signed 16-bit little-endian interleaved stereo samples. A SIG
++ * manifest (type 2) uses value as an eight-program bit mask and has no payload.
++ */
++static void dump_audio_frame(FILE *fp, unsigned int program, const int16_t *data, size_t count)
++{
++    const uint16_t endian_test = 1;
++    uint8_t header[8] = { 'H', 'A', 'P', '1', 1, program, count >> 8, count };
++
++    assert(program < 8);
++    assert(count <= UINT16_MAX);
++    fwrite(header, sizeof(header), 1, fp);
++    if (*(const uint8_t *)&endian_test)
++    {
++        fwrite(data, sizeof(data[0]), count, fp);
++    }
++    else
++    {
++        for (size_t i = 0; i < count; i++)
++        {
++            uint16_t sample = data[i];
++            fputc(sample & 0xff, fp);
++            fputc(sample >> 8, fp);
++        }
++    }
++    fflush(fp);
++}
++
++static void dump_audio_manifest(FILE *fp, uint8_t programs)
++{
++    uint8_t header[8] = { 'H', 'A', 'P', '1', 2, programs, 0, 0 };
++
++    fwrite(header, sizeof(header), 1, fp);
++    fflush(fp);
++}
++
++/*
++ * HDD1 is an opt-in, timestamped PCM protocol for diversity monitoring:
++ *
++ *   magic, record type, track, stereo-frame count, 44.1 kHz start sample
++ *
++ * Audio payloads are signed 16-bit little-endian interleaved stereo. Track 0
++ * is analog FM L+R and track 1 is HD1. Service records (type 2) store blend
++ * control in byte 5, signed digital gain in byte 6, latency frame periods in
++ * byte 7, and post-decoded common delay samples in the 64-bit value.
++ */
++static void dump_diversity_header(
++    FILE *fp,
++    uint8_t record_type,
++    uint8_t track,
++    uint16_t frame_count,
++    uint64_t start_sample
++)
++{
++    uint8_t header[16] = {
++        'H', 'D', 'D', '1', record_type, track,
++        frame_count >> 8, frame_count
++    };
++    for (int index = 0; index < 8; index++)
++        header[8 + index] = start_sample >> (56 - index * 8);
++    fwrite(header, sizeof(header), 1, fp);
++}
++
++static void dump_diversity_audio(
++    FILE *fp,
++    uint8_t track,
++    const int16_t *data,
++    size_t count,
++    uint64_t start_sample
++)
++{
++    const uint16_t endian_test = 1;
++    assert(count > 0 && count % 2 == 0 && count / 2 <= UINT16_MAX);
++    dump_diversity_header(fp, 1, track, count / 2, start_sample);
++    if (*(const uint8_t *)&endian_test)
++    {
++        fwrite(data, sizeof(data[0]), count, fp);
++    }
++    else
++    {
++        for (size_t index = 0; index < count; index++)
++        {
++            const uint16_t sample = data[index];
++            fputc(sample & 0xff, fp);
++            fputc(sample >> 8, fp);
++        }
++    }
++    fflush(fp);
++}
++
++static void dump_diversity_service(state_t *st)
++{
++    assert(st->diversity_frames_file);
++    uint8_t header[16] = {
++        'H', 'D', 'D', '1', 2,
++        st->diversity_blend_control,
++        (uint8_t)st->diversity_digital_gain,
++        st->diversity_latency_frames
++    };
++    const uint64_t common_delay_samples =
++        (uint64_t)st->diversity_common_delay_frames * NRSC5_AUDIO_FRAME_SAMPLES;
++    for (int index = 0; index < 8; index++)
++        header[8 + index] = common_delay_samples >> (56 - index * 8);
++    fwrite(header, sizeof(header), 1, st->diversity_frames_file);
++    fflush(st->diversity_frames_file);
++}
++
+ static void dump_aas_file(state_t *st, const nrsc5_event_t *evt)
+ {
+ #if defined(WIN32) || defined(_WIN32)
+@@ -365,7 +485,37 @@ static void callback(const nrsc5_event_t *evt, void *opaque)
+         }
+         break;
+     case NRSC5_EVENT_AUDIO:
+-        push_audio_buffer(st, evt->audio.program, evt->audio.data, evt->audio.count);
++        if (
++            st->diversity_frames_file &&
++            st->diversity_service_known &&
++            evt->audio.program == 0
++        )
++        {
++            const uint64_t common_delay_samples =
++                (uint64_t)st->diversity_common_delay_frames *
++                NRSC5_AUDIO_FRAME_SAMPLES;
++            dump_diversity_audio(
++                st->diversity_frames_file,
++                1,
++                evt->audio.data,
++                evt->audio.count,
++                evt->audio.sample_index + common_delay_samples
++            );
++        }
++        else if (st->audio_frames_file)
++            dump_audio_frame(st->audio_frames_file, evt->audio.program, evt->audio.data, evt->audio.count);
++        else if (!st->diversity_frames_file)
++            push_audio_buffer(st, evt->audio.program, evt->audio.data, evt->audio.count);
++        break;
++    case NRSC5_EVENT_ANALOG_AUDIO:
++        if (st->diversity_frames_file)
++            dump_diversity_audio(
++                st->diversity_frames_file,
++                0,
++                evt->analog_audio.data,
++                evt->analog_audio.count,
++                evt->analog_audio.sample_index
++            );
+         break;
+     case NRSC5_EVENT_SYNC:
+         log_info("Synchronized");
+@@ -414,6 +564,18 @@ static void callback(const nrsc5_event_t *evt, void *opaque)
+         }
+         break;
+     case NRSC5_EVENT_SIG:
++        if (st->audio_frames_file)
++        {
++            uint8_t programs = 0;
++            for (sig_service = evt->sig.services; sig_service != NULL; sig_service = sig_service->next)
++            {
++                if (sig_service->type == NRSC5_SIG_SERVICE_AUDIO &&
++                    sig_service->number >= 1 && sig_service->number <= 8)
++                    programs |= 1 << (sig_service->number - 1);
++            }
++            if (programs)
++                dump_audio_manifest(st->audio_frames_file, programs);
++        }
+         for (sig_service = evt->sig.services; sig_service != NULL; sig_service = sig_service->next)
+         {
+             log_info("SIG Service: type=%s number=%d name=%s",
+@@ -546,6 +708,15 @@ static void callback(const nrsc5_event_t *evt, void *opaque)
+                 evt->audio_service.digital_audio_gain,
+                 evt->audio_service.common_delay,
+                 evt->audio_service.latency);
++        if (st->diversity_frames_file && evt->audio_service.program == 0)
++        {
++            st->diversity_service_known = 1;
++            st->diversity_blend_control = evt->audio_service.blend_control;
++            st->diversity_digital_gain = evt->audio_service.digital_audio_gain;
++            st->diversity_common_delay_frames = evt->audio_service.common_delay;
++            st->diversity_latency_frames = evt->audio_service.latency;
++            dump_diversity_service(st);
++        }
+         break;
+     case NRSC5_EVENT_HERE_IMAGE:
+         if (st->aas_files_path)
+@@ -792,7 +963,7 @@ static void *input_main(void *arg)
+ 
+ static void help(const char *progname)
+ {
+-    fprintf(stderr, "Usage: %s [-v] [-q] [--am] [-l log-level] [-d device-index] [-H rtltcp-host] [-p ppm-error] [-g gain] [-r iq-input] [--iq-input-format {cu8,cs16}] [-w iq-output] [-o audio-output] [-t audio-type] [-T] [-D direct-sampling-mode] [--dump-hdc hdc-output] [--dump-aas-files directory] frequency program\n", progname);
++    fprintf(stderr, "Usage: %s [-v] [-q] [--am] [-l log-level] [-d device-index] [-H rtltcp-host] [-p ppm-error] [-g gain] [-r iq-input] [--iq-input-format {cu8,cs16}] [-w iq-output] [-o audio-output] [-t audio-type] [-T] [-D direct-sampling-mode] [--dump-hdc hdc-output] [--dump-audio-frames output] [--dump-diversity-frames output] [--dump-aas-files directory] frequency [program]\n", progname);
+ }
+ 
+ static int parse_args(state_t *st, int argc, char *argv[])
+@@ -802,10 +973,15 @@ static int parse_args(state_t *st, int argc, char *argv[])
+         { "dump-hdc", required_argument, NULL, 2 },
+         { "am", no_argument, NULL, 3 },
+         { "iq-input-format", required_argument, NULL, 4 },
++        { "dump-audio-frames", required_argument, NULL, 5 },
++        { "hdradio-cast-pcm-protocol", no_argument, NULL, 6 },
++        { "dump-diversity-frames", required_argument, NULL, 7 },
++        { "hdradio-cast-diversity-protocol", no_argument, NULL, 8 },
+         { 0 }
+     };
+     const char *version = NULL;
+     char *output_name = NULL, *audio_name = NULL, *hdc_name = NULL;
++    char *audio_frames_name = NULL, *diversity_frames_name = NULL;
+     char *audio_type = "wav";
+     char *endptr;
+     int opt;
+@@ -846,6 +1022,18 @@ static int parse_args(state_t *st, int argc, char *argv[])
+                 return -1;
+             }
+             break;
++        case 5:
++            audio_frames_name = optarg;
++            break;
++        case 6:
++            printf("HAP1\n");
++            return 1;
++        case 7:
++            diversity_frames_name = optarg;
++            break;
++        case 8:
++            printf("HDD1\n");
++            return 1;
+         case 'r':
+             st->input_name = strdup(optarg);
+             break;
+@@ -902,7 +1090,8 @@ static int parse_args(state_t *st, int argc, char *argv[])
+         }
+     }
+ 
+-    if (optind + (!st->input_name + 1) != argc)
++    const int tagged_output = audio_frames_name || diversity_frames_name;
++    if (optind + (!st->input_name + !tagged_output) != argc)
+     {
+         help(argv[0]);
+         return 1;
+@@ -922,22 +1111,74 @@ static int parse_args(state_t *st, int argc, char *argv[])
+             st->freq *= 1e6f;
+     }
+ 
+-    st->program = strtoul(argv[optind++], &endptr, 0);
+-    if (*endptr != 0)
++    if (audio_frames_name && diversity_frames_name)
+     {
+-        log_fatal("Invalid program.");
++        log_fatal("--dump-audio-frames and --dump-diversity-frames are mutually exclusive.");
++        return -1;
++    }
++    if (tagged_output && (audio_name || hdc_name))
++    {
++        log_fatal("tagged audio output cannot be combined with -o or --dump-hdc.");
++        return -1;
++    }
++    if (diversity_frames_name && st->mode != NRSC5_MODE_FM)
++    {
++        log_fatal("--dump-diversity-frames supports FM only.");
++        return -1;
++    }
++    if (
++        diversity_frames_name && output_name &&
++        strcmp(diversity_frames_name, "-") == 0 &&
++        strcmp(output_name, "-") == 0
++    )
++    {
++        log_fatal("diversity frames and IQ output cannot both use stdout.");
+         return -1;
+     }
+ 
+-    if (audio_name)
+-        st->dev = open_ao_file(audio_name, audio_type);
+-    else
+-        st->dev = open_ao_live();
++    if (!tagged_output)
++    {
++        st->program = strtoul(argv[optind++], &endptr, 0);
++        if (*endptr != 0)
++        {
++            log_fatal("Invalid program.");
++            return -1;
++        }
++
++        if (audio_name)
++            st->dev = open_ao_file(audio_name, audio_type);
++        else
++            st->dev = open_ao_live();
+ 
+-    if (st->dev == NULL)
++        if (st->dev == NULL)
++        {
++            log_fatal("Unable to open audio device.");
++            return 1;
++        }
++    }
++    else if (audio_frames_name)
+     {
+-        log_fatal("Unable to open audio device.");
+-        return 1;
++        if (strcmp(audio_frames_name, "-") == 0)
++            st->audio_frames_file = stdout;
++        else
++            st->audio_frames_file = fopen(audio_frames_name, "wb");
++        if (st->audio_frames_file == NULL)
++        {
++            log_fatal("Unable to open audio frame output.");
++            return 1;
++        }
++    }
++    else
++    {
++        if (strcmp(diversity_frames_name, "-") == 0)
++            st->diversity_frames_file = stdout;
++        else
++            st->diversity_frames_file = fopen(diversity_frames_name, "wb");
++        if (st->diversity_frames_file == NULL)
++        {
++            log_fatal("Unable to open diversity frame output.");
++            return 1;
++        }
+     }
+ 
+     if (output_name)
+@@ -992,6 +1233,10 @@ static void cleanup(state_t *st)
+         fclose(st->hdc_file);
+     if (st->iq_file)
+         fclose(st->iq_file);
++    if (st->audio_frames_file)
++        fclose(st->audio_frames_file);
++    if (st->diversity_frames_file)
++        fclose(st->diversity_frames_file);
+ 
+     free(st->input_name);
+     free(st->aas_files_path);
+@@ -1084,11 +1329,24 @@ int main(int argc, char *argv[])
+         return 1;
+     }
+     nrsc5_set_mode(radio, st->mode);
++    if (
++        st->diversity_frames_file &&
++        nrsc5_set_analog_audio_enabled(radio, 1) != 0
++    )
++    {
++        log_fatal("Enable analog FM audio failed.");
++        return 1;
++    }
+     if (st->gain >= 0.0f)
+         nrsc5_set_gain(radio, st->gain);
+     nrsc5_set_callback(radio, callback, st);
+     nrsc5_start(radio);
+ 
++    /*
++     * In tagged-frame mode this thread has no audio buffers to play, but it
++     * still provides the blocking live-receiver lifetime. It wakes and exits
++     * when input EOF or a lost device calls done_signal().
++     */
+     pthread_create(&audio_thread, NULL, audio_main, st);
+     pthread_create(&input_thread, NULL, input_main, st);
+ 
+diff --git a/src/nrsc5.c b/src/nrsc5.c
+index 9bc6483..e1fe02d 100644
+--- a/src/nrsc5.c
++++ b/src/nrsc5.c
+@@ -212,6 +212,8 @@ static void nrsc5_init(nrsc5_t *st)
+     st->stopped = 1;
+     st->worker_stopped = 1;
+     st->auto_gain = 1;
++    st->analog_audio_enabled = 0;
++    st->audio_sample_index = 0;
+     st->gain = -1;
+     st->freq = NRSC5_SCAN_BEGIN;
+     st->mode = NRSC5_MODE_FM;
+@@ -592,6 +594,15 @@ void nrsc5_set_callback(nrsc5_t *st, nrsc5_callback_t callback, void *opaque)
+         pthread_mutex_unlock(&st->worker_mutex);
+ }
+ 
++int nrsc5_set_analog_audio_enabled(nrsc5_t *st, int enabled)
++{
++    if (!st->stopped)
++        return 1;
++    st->analog_audio_enabled = enabled != 0;
++    analog_fm_reset(&st->input.analog_fm);
++    return 0;
++}
++
+ int nrsc5_pipe_samples_cu8(nrsc5_t *st, const uint8_t *samples, unsigned int length)
+ {
+     unsigned int sample_groups;
+@@ -735,6 +746,23 @@ void nrsc5_report_audio(nrsc5_t *st, unsigned int program, const int16_t *data,
+     evt.audio.program = program;
+     evt.audio.data = data;
+     evt.audio.count = count;
++    evt.audio.sample_index = st->audio_sample_index;
++    nrsc5_report(st, &evt);
++}
++
++void nrsc5_report_analog_audio(
++    nrsc5_t *st,
++    const int16_t *data,
++    size_t count,
++    uint64_t sample_index
++)
++{
++    nrsc5_event_t evt;
++
++    evt.event = NRSC5_EVENT_ANALOG_AUDIO;
++    evt.analog_audio.data = data;
++    evt.analog_audio.count = count;
++    evt.analog_audio.sample_index = sample_index;
+     nrsc5_report(st, &evt);
+ }
+ 
+diff --git a/src/output.c b/src/output.c
+index af3ad5d..2ae2d87 100644
+--- a/src/output.c
++++ b/src/output.c
+@@ -101,6 +101,32 @@ void output_advance(output_t *st)
+ {
+     unsigned int program, frame;
+     unsigned int audio_frames = (st->radio->mode == NRSC5_MODE_FM ? 2 : 4);
++    uint64_t cycle_start_sample = st->radio->audio_sample_index;
++
++    if (st->radio->mode == NRSC5_MODE_FM && st->radio->analog_audio_enabled)
++    {
++        const int16_t *analog_samples = NULL;
++        cycle_start_sample = st->radio->input.analog_fm.tick_sample;
++        if (analog_fm_advance(
++            &st->radio->input.analog_fm,
++            &analog_samples,
++            &cycle_start_sample
++        ))
++        {
++            nrsc5_report_analog_audio(
++                st->radio,
++                analog_samples,
++                NRSC5_AUDIO_FRAME_SAMPLES * 2,
++                cycle_start_sample
++            );
++            nrsc5_report_analog_audio(
++                st->radio,
++                analog_samples + NRSC5_AUDIO_FRAME_SAMPLES * 2,
++                NRSC5_AUDIO_FRAME_SAMPLES * 2,
++                cycle_start_sample + NRSC5_AUDIO_FRAME_SAMPLES
++            );
++        }
++    }
+ 
+     for (program = 0; program < MAX_PROGRAMS; program++)
+     {
+@@ -111,6 +137,8 @@ void output_advance(output_t *st)
+ 
+         for (frame = 0; frame < audio_frames; frame++)
+         {
++            st->radio->audio_sample_index = cycle_start_sample
++                + frame * NRSC5_AUDIO_FRAME_SAMPLES;
+             packet_t* pkt = &elastic->packets[elastic->audio_offset];
+ #ifdef USE_FAAD2
+             int produced_audio = 0;
+@@ -165,6 +193,8 @@ void output_advance(output_t *st)
+             elastic->audio_offset = (elastic->audio_offset + 1) % ELASTIC_BUFFER_LEN;
+         }
+     }
++    st->radio->audio_sample_index = cycle_start_sample
++        + audio_frames * NRSC5_AUDIO_FRAME_SAMPLES;
+ }
+ 
+ static void aas_free_lot(aas_file_t *file)
+diff --git a/src/private.h b/src/private.h
+index 955f89d..30e5ccf 100644
+--- a/src/private.h
++++ b/src/private.h
+@@ -24,6 +24,8 @@ struct nrsc5_t
+     int mode;
+     int gain;
+     int auto_gain;
++    int analog_audio_enabled;
++    uint64_t audio_sample_index;
+     int stopped;
+     int worker_stopped;
+     int closed;
+@@ -54,6 +56,7 @@ void nrsc5_report_mer(nrsc5_t *, float lower, float upper);
+ void nrsc5_report_ber(nrsc5_t *, float cber);
+ void nrsc5_report_hdc(nrsc5_t *, unsigned int program, const packet_t* pkt);
+ void nrsc5_report_audio(nrsc5_t *, unsigned int program, const int16_t *data, size_t count);
++void nrsc5_report_analog_audio(nrsc5_t *, const int16_t *data, size_t count, uint64_t sample_index);
+ void nrsc5_report_stream(nrsc5_t *, uint16_t seq, unsigned int size, const uint8_t *data,
+                          nrsc5_sig_service_t *service, nrsc5_sig_component_t *component);
+ void nrsc5_report_packet(nrsc5_t *, uint16_t seq, unsigned int size, const uint8_t *data,
+diff --git a/src/analog_fm.c b/src/analog_fm.c
+new file mode 100644
+index 0000000..c6458f3
+--- /dev/null
++++ b/src/analog_fm.c
+@@ -0,0 +1,225 @@
++/*
++ * Diagnostic analog-FM demodulator for diversity-delay measurements.
++ *
++ * This deliberately produces L+R mono in both output channels. Diversity
++ * alignment is measured on L+R, and avoiding a stereo-pilot PLL makes weak-
++ * signal behavior deterministic. The complex channel filter rejects the HD
++ * Radio sidebands before the quadrature discriminator.
++ */
++
++#include "analog_fm.h"
++
++#include <math.h>
++#include <string.h>
++
++#include <nrsc5.h>
++
++#define CHANNEL_TAPS 127
++#define CHANNEL_DECIMATION 3
++#define COMPOSITE_RATE (NRSC5_SAMPLE_RATE_CS16_FM / CHANNEL_DECIMATION)
++#define AUDIO_CUTOFF_HZ 15000.0
++#define FM_DEVIATION_HZ 75000.0
++#define FM_CHANNEL_CUTOFF_HZ 100000.0
++#define FM_DEEMPHASIS_SECONDS 0.000075
++#define DC_BLOCK_HZ 20.0
++
++static void biquad_lowpass_init(
++    analog_fm_biquad_t *filter,
++    double cutoff,
++    double sample_rate,
++    double q
++)
++{
++    const double omega = 2.0 * M_PI * cutoff / sample_rate;
++    const double cosine = cos(omega);
++    const double alpha = sin(omega) / (2.0 * q);
++    const double a0 = 1.0 + alpha;
++
++    filter->b0 = (float)(((1.0 - cosine) / 2.0) / a0);
++    filter->b1 = (float)((1.0 - cosine) / a0);
++    filter->b2 = filter->b0;
++    filter->a1 = (float)((-2.0 * cosine) / a0);
++    filter->a2 = (float)((1.0 - alpha) / a0);
++    filter->z1 = 0.0f;
++    filter->z2 = 0.0f;
++}
++
++static float biquad_push(analog_fm_biquad_t *filter, float sample)
++{
++    const float output = filter->b0 * sample + filter->z1;
++    filter->z1 = filter->b1 * sample - filter->a1 * output + filter->z2;
++    filter->z2 = filter->b2 * sample - filter->a2 * output;
++    return output;
++}
++
++static void channel_filter_init(analog_fm_t *st)
++{
++    const int midpoint = (CHANNEL_TAPS - 1) / 2;
++    const double normalized_cutoff = FM_CHANNEL_CUTOFF_HZ /
++                                     NRSC5_SAMPLE_RATE_CS16_FM;
++    double sum = 0.0;
++
++    for (int index = 0; index < CHANNEL_TAPS; index++)
++    {
++        const int offset = index - midpoint;
++        const double sinc = offset == 0
++            ? 2.0 * normalized_cutoff
++            : sin(2.0 * M_PI * normalized_cutoff * offset) / (M_PI * offset);
++        const double window = 0.42
++            - 0.5 * cos(2.0 * M_PI * index / (CHANNEL_TAPS - 1))
++            + 0.08 * cos(4.0 * M_PI * index / (CHANNEL_TAPS - 1));
++        st->channel_taps[index] = (float)(sinc * window);
++        sum += st->channel_taps[index];
++    }
++    for (int index = 0; index < CHANNEL_TAPS; index++)
++        st->channel_taps[index] = (float)(st->channel_taps[index] / sum);
++}
++
++void analog_fm_init(analog_fm_t *st)
++{
++    memset(st, 0, sizeof(*st));
++    channel_filter_init(st);
++    biquad_lowpass_init(
++        &st->audio_lowpass[0],
++        AUDIO_CUTOFF_HZ,
++        COMPOSITE_RATE,
++        0.541196100146197
++    );
++    biquad_lowpass_init(
++        &st->audio_lowpass[1],
++        AUDIO_CUTOFF_HZ,
++        COMPOSITE_RATE,
++        1.306562964876377
++    );
++}
++
++void analog_fm_reset(analog_fm_t *st)
++{
++    analog_fm_init(st);
++}
++
++static float complex channel_filter_push(analog_fm_t *st, float complex sample)
++{
++    float complex output = 0.0f;
++    st->channel_history[st->channel_index] = sample;
++    st->channel_index = (st->channel_index + 1) % CHANNEL_TAPS;
++
++    unsigned int history_index = st->channel_index;
++    for (int tap = 0; tap < CHANNEL_TAPS; tap++)
++    {
++        history_index = history_index == 0 ? CHANNEL_TAPS - 1 : history_index - 1;
++        output += st->channel_taps[tap] * st->channel_history[history_index];
++    }
++    return output;
++}
++
++static void append_composite_sample(analog_fm_t *st, float complex sample)
++{
++    if (!st->have_previous_sample)
++    {
++        st->previous_sample = sample;
++        st->have_previous_sample = 1;
++        return;
++    }
++
++    const float complex product = sample * conjf(st->previous_sample);
++    st->previous_sample = sample;
++    float audio = atan2f(cimagf(product), crealf(product));
++    audio *= (float)(COMPOSITE_RATE / (2.0 * M_PI * FM_DEVIATION_HZ));
++
++    const float dc_coefficient = (float)exp(
++        -2.0 * M_PI * DC_BLOCK_HZ / COMPOSITE_RATE
++    );
++    const float dc_output = audio - st->dc_previous_input
++        + dc_coefficient * st->dc_previous_output;
++    st->dc_previous_input = audio;
++    st->dc_previous_output = dc_output;
++
++    audio = biquad_push(&st->audio_lowpass[0], dc_output);
++    audio = biquad_push(&st->audio_lowpass[1], audio);
++
++    const float deemphasis_alpha = (float)(1.0 - exp(
++        -1.0 / (COMPOSITE_RATE * FM_DEEMPHASIS_SECONDS)
++    ));
++    st->deemphasis_state += deemphasis_alpha * (audio - st->deemphasis_state);
++
++    if (st->interval_count < sizeof(st->interval_audio) / sizeof(float))
++        st->interval_audio[st->interval_count++] = st->deemphasis_state;
++    else
++        st->interval_overflow = 1;
++}
++
++void analog_fm_push(analog_fm_t *st, const cint16_t *samples, size_t count)
++{
++    for (size_t index = 0; index < count; index++)
++    {
++        /* acquire.c conjugates FM IQ; use the identical spectral convention. */
++        const float complex sample = CMPLXF(
++            samples[index].r / 32768.0f,
++            samples[index].i / -32768.0f
++        );
++        const float complex filtered = channel_filter_push(st, sample);
++        if (st->decimation_phase == 0)
++            append_composite_sample(st, filtered);
++        st->decimation_phase = (st->decimation_phase + 1) % CHANNEL_DECIMATION;
++    }
++}
++
++static int16_t quantize(float sample)
++{
++    /* Leave headroom for over-deviated stations and discriminator transients. */
++    sample *= 0.85f;
++    if (sample > 1.0f)
++        sample = 1.0f;
++    else if (sample < -1.0f)
++        sample = -1.0f;
++    return (int16_t)lrintf(sample * 32767.0f);
++}
++
++int analog_fm_advance(
++    analog_fm_t *st,
++    const int16_t **samples,
++    uint64_t *start_sample
++)
++{
++    if (!st->have_tick_epoch)
++    {
++        /* The acquisition buffer contains one overlap symbol of pre-roll. */
++        st->have_tick_epoch = 1;
++        *start_sample = st->tick_sample;
++        st->tick_sample += ANALOG_FM_FRAMES_PER_TICK;
++        st->interval_count = 0;
++        st->interval_overflow = 0;
++        return 0;
++    }
++
++    const size_t input_count = st->interval_count;
++    const int valid = !st->interval_overflow && input_count >= 2;
++    if (valid)
++    {
++        for (size_t frame = 0; frame < ANALOG_FM_FRAMES_PER_TICK; frame++)
++        {
++            double position = ((frame + 0.5) * input_count /
++                               ANALOG_FM_FRAMES_PER_TICK) - 0.5;
++            if (position < 0.0)
++                position = 0.0;
++            if (position > input_count - 1)
++                position = input_count - 1;
++            const size_t left = (size_t)position;
++            const size_t right = left + 1 < input_count ? left + 1 : left;
++            const float fraction = (float)(position - left);
++            const float value = st->interval_audio[left]
++                + fraction * (st->interval_audio[right] - st->interval_audio[left]);
++            const int16_t pcm = quantize(value);
++            st->output[frame * 2] = pcm;
++            st->output[frame * 2 + 1] = pcm;
++        }
++    }
++
++    *samples = st->output;
++    *start_sample = st->tick_sample;
++    st->tick_sample += ANALOG_FM_FRAMES_PER_TICK;
++    st->interval_count = 0;
++    st->interval_overflow = 0;
++    return valid;
++}
+diff --git a/src/analog_fm.h b/src/analog_fm.h
+new file mode 100644
+index 0000000..965483b
+--- /dev/null
++++ b/src/analog_fm.h
+@@ -0,0 +1,53 @@
++#pragma once
++
++#include <complex.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#include "defines.h"
++
++#define ANALOG_FM_FRAMES_PER_TICK 4096
++#define ANALOG_FM_STEREO_SAMPLES (ANALOG_FM_FRAMES_PER_TICK * 2)
++
++typedef struct
++{
++    float b0, b1, b2, a1, a2;
++    float z1, z2;
++} analog_fm_biquad_t;
++
++typedef struct
++{
++    float channel_taps[127];
++    float complex channel_history[127];
++    unsigned int channel_index;
++    unsigned int decimation_phase;
++    float complex previous_sample;
++    int have_previous_sample;
++
++    float dc_previous_input;
++    float dc_previous_output;
++    float deemphasis_state;
++    analog_fm_biquad_t audio_lowpass[2];
++
++    float interval_audio[32768];
++    size_t interval_count;
++    int interval_overflow;
++    int have_tick_epoch;
++    uint64_t tick_sample;
++    int16_t output[ANALOG_FM_STEREO_SAMPLES];
++} analog_fm_t;
++
++void analog_fm_init(analog_fm_t *st);
++void analog_fm_reset(analog_fm_t *st);
++void analog_fm_push(analog_fm_t *st, const cint16_t *samples, size_t count);
++
++/*
++ * Close one NRSC-5 playout interval and produce exactly 4,096 mono-duplicated
++ * stereo frames slaved to that interval. The first call establishes the
++ * common epoch and intentionally discards acquisition pre-roll.
++ */
++int analog_fm_advance(
++    analog_fm_t *st,
++    const int16_t **samples,
++    uint64_t *start_sample
++);

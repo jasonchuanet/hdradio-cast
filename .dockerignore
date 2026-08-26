@@ -1,0 +1,13 @@
+.git
+.github
+.venv
+__pycache__
+*.py[cod]
+*.egg-info
+captures
+analysis
+*.cu8
+*.cs16
+*.hdc
+*.ts
+

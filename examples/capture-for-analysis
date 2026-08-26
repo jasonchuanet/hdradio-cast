@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+frequency="${1:?usage: capture-for-analysis FREQUENCY_MHZ [DIRECTORY] [PROGRAM]}"
+directory="${2:-analysis}"
+program="${3:-0}"
+
+mkdir -p "${directory}"
+
+hdradio-cast receive "${frequency}" \
+  --program "${program}" \
+  --output "${directory}/audio.ts" \
+  --analysis-output "${directory}/hdc.ts" \
+  --save-iq "${directory}/rf.cu8" \
+  --save-hdc "${directory}/program${program}.hdc" \
+  --metadata-jsonl "${directory}/events.jsonl" \
+  --aas-dir "${directory}/aas"

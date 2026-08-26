@@ -1,0 +1,19 @@
+.DS_Store
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.coverage
+htmlcov/
+
+# Receiver output can be very large.
+captures/
+analysis/
+*.cu8
+*.cs16
+*.hdc
+*.ts
+*.jsonl
+

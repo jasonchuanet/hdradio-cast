@@ -44,7 +44,7 @@ jobs:
         run: |
           docker run --rm --entrypoint sh hdradio-cast:ci -c '
             xz -dc /usr/src/nrsc5/support/sample.xz |
-              hdradio-cast receive --iq-input - --iq-format cu8 \
+              hdradio-cast receive --iq-input - --iq-format cu8 --program 0 \
                 --output /tmp/sample.ts \
                 --analysis-output /tmp/sample.hdc.ts \
                 --save-hdc /tmp/sample.hdc \

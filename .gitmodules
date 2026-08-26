@@ -1,0 +1,4 @@
+[submodule "nrsc5"]
+	path = nrsc5
+	url = https://github.com/theori-io/nrsc5.git
+	shallow = true

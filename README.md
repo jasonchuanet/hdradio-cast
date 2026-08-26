@@ -99,7 +99,7 @@ sudo apt install \
   libao-dev libfftw3-dev librtlsdr-dev libusb-1.0-0-dev \
   ffmpeg python3-venv rtl-sdr xz-utils
 
-git clone --branch v3.2.0 --depth 1 https://github.com/theori-io/nrsc5.git
+git submodule update --init --depth 1 nrsc5
 patch -d nrsc5 -p1 < patches/nrsc5-hap1.patch
 cmake -S nrsc5 -B nrsc5/build -DCMAKE_BUILD_TYPE=Release
 cmake --build nrsc5/build --parallel

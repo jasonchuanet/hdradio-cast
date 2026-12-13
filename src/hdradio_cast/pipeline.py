@@ -13,7 +13,7 @@ import time
 from collections import deque
 from enum import Enum, auto
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import SpooledTemporaryFile, TemporaryDirectory
 from typing import IO, BinaryIO
 
 from .analysis_transport import HdcMpegTsWriter
@@ -30,6 +30,7 @@ from .program_stream import (
 
 _PROGRAM_DISCOVERY_TIMEOUT = 5.0
 _PCM_QUEUE_FRAMES = 256
+_DISCOVERY_SPOOL_BYTES = 1024 * 1024  # Per program; larger replays spill to disk.
 _PCM_EOF = object()
 
 
@@ -324,7 +325,7 @@ class _AllProgramsRelay:
         self.condition = threading.Condition()
         self.programs: set[int] = set()
         self.manifest: set[int] | None = None
-        self.pending: dict[int, list[bytes]] = {}
+        self.pending: dict[int, SpooledTemporaryFile[bytes]] = {}
         self.queues: dict[int, queue.Queue[bytes | object]] | None = None
         self.first_audio_at: float | None = None
         self.eof = False
@@ -359,9 +360,11 @@ class _AllProgramsRelay:
                             self.first_audio_at = time.monotonic()
                         self.programs.add(record.program)
                         if self.queues is None:
-                            self.pending.setdefault(record.program, []).append(
-                                record.pcm
-                            )
+                            if record.program not in self.pending:
+                                self.pending[record.program] = SpooledTemporaryFile(
+                                    max_size=_DISCOVERY_SPOOL_BYTES
+                                )
+                            self.pending[record.program].write(record.pcm)
                         else:
                             destination = self.queues.get(record.program)
                             payload = record.pcm
@@ -429,47 +432,54 @@ class _AllProgramsRelay:
             write_fds.append(write_fd)
             destinations[program] = queue.Queue(maxsize=_PCM_QUEUE_FRAMES)
 
+        # Hand the discovery bytes to the pipe writers, not the bounded queues.
+        # Fast file replay can already be at EOF here. Blocking on a full queue
+        # would deadlock: FFmpeg cannot read from these pipes until we return.
+        with self.condition:
+            if self.queues is not None:
+                raise RuntimeError("all-program PCM relay is already active")
+            self.queues = destinations
+            if self.eof:
+                # The reader already took its snapshot of active destinations.
+                for destination in destinations.values():
+                    destination.put_nowait(_PCM_EOF)
+
         for program, write_fd in zip(programs, write_fds, strict=True):
-            destination = destinations[program]
-
-            def write_pcm(
-                *,
-                fd: int = write_fd,
-                frames: queue.Queue[bytes | object] = destination,
-            ) -> None:
-                try:
-                    with os.fdopen(fd, "wb", buffering=0) as output:
-                        while not self.failed.is_set():
-                            frame = frames.get()
-                            if frame is _PCM_EOF:
-                                break
-                            assert isinstance(frame, bytes)
-                            output.write(frame)
-                except (BrokenPipeError, OSError) as exc:
-                    if not self.failed.is_set():
-                        self.errors.append(exc)
-                    self.failed.set()
-
             writer = threading.Thread(
-                target=write_pcm,
+                target=self._write_pcm,
+                args=(write_fd, self.pending[program], destinations[program]),
                 name=f"hdradio-cast-HD{program + 1}-writer",
                 daemon=True,
             )
             self.writers.append(writer)
             writer.start()
 
-        with self.condition:
-            if self.queues is not None:
-                raise RuntimeError("all-program PCM relay is already active")
-            self.queues = destinations
-            for program, destination in destinations.items():
-                for frame in self.pending.get(program, ()):
-                    destination.put_nowait(frame)
-                if self.eof:
-                    destination.put_nowait(_PCM_EOF)
-            self.pending.clear()
-            self.condition.notify_all()
         return tuple(read_fds)
+
+    def _write_pcm(
+        self,
+        fd: int,
+        backlog: SpooledTemporaryFile[bytes],
+        frames: queue.Queue[bytes | object],
+    ) -> None:
+        try:
+            with os.fdopen(fd, "wb", buffering=0) as output:
+                # Once queues are installed, the reader no longer touches the
+                # spool. Preserve byte order across this handoff, including EOF.
+                with backlog:
+                    backlog.seek(0)
+                    while not self.failed.is_set() and (chunk := backlog.read(65536)):
+                        output.write(chunk)
+                while not self.failed.is_set():
+                    frame = frames.get()
+                    if frame is _PCM_EOF:
+                        break
+                    assert isinstance(frame, bytes)
+                    output.write(frame)
+        except OSError as exc:
+            if not self.failed.is_set():
+                self.errors.append(exc)
+            self.failed.set()
 
     def stop(self) -> None:
         self.failed.set()
@@ -483,6 +493,10 @@ class _AllProgramsRelay:
         self.reader.join()
         for writer in self.writers:
             writer.join(timeout=5)
+        # Includes non-selected programs and aborted discovery.
+        for backlog in self.pending.values():
+            backlog.close()
+        self.pending.clear()
 
 
 def run_receive(config: ReceiveConfig, *, stderr: IO[str] = sys.stderr) -> int:
@@ -508,31 +522,31 @@ def _run_receive_all(config: ReceiveConfig, *, stderr: IO[str]) -> int:
     decoder_stdin: int | None = (
         None if config.iq_input == "-" else subprocess.DEVNULL
     )
-    decoder = subprocess.Popen(
-        build_nrsc5_command(config),
-        stdin=decoder_stdin,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=False,
-    )
-    assert decoder.stdout is not None
-    assert decoder.stderr is not None
-
-    started = time.monotonic()
-    deadline = started + config.duration if config.duration is not None else None
-    decoder_tail: deque[str] = deque(maxlen=20)
-    ffmpeg_tail: deque[str] = deque(maxlen=20)
-    interrupted_status: int | None = None
-    decoder_stop = _StopOutcome.ALREADY_EXITED
-    deadline_expired = False
-    muxer_ended_before_decoder = False
-    muxer_finalize_timed_out = False
-    muxer: subprocess.Popen[bytes] | None = None
-    muxer_code: int | None = None
-    read_fds: tuple[int, ...] = ()
-    relay = _AllProgramsRelay(decoder.stdout)
-
     with EventSink(config.metadata_jsonl, overwrite=config.overwrite) as sink:
+        decoder = subprocess.Popen(
+            build_nrsc5_command(config),
+            stdin=decoder_stdin,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=False,
+        )
+        assert decoder.stdout is not None
+        assert decoder.stderr is not None
+
+        started = time.monotonic()
+        deadline = started + config.duration if config.duration is not None else None
+        decoder_tail: deque[str] = deque(maxlen=20)
+        ffmpeg_tail: deque[str] = deque(maxlen=20)
+        interrupted_status: int | None = None
+        decoder_stop = _StopOutcome.ALREADY_EXITED
+        deadline_expired = False
+        muxer_ended_before_decoder = False
+        muxer_finalize_timed_out = False
+        muxer: subprocess.Popen[bytes] | None = None
+        muxer_code: int | None = None
+        read_fds: tuple[int, ...] = ()
+        relay = _AllProgramsRelay(decoder.stdout)
+
         decoder_text = _TextReader(decoder.stderr)
         decoder_stderr_thread = threading.Thread(
             target=_drain_lines,

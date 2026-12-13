@@ -33,7 +33,16 @@ The synthetic integration test runs when `ffmpeg` and `ffprobe` are available.
 
 ## Decoder acceptance
 
-Use the upstream sample and a stable decoder build:
+CI runs the Python matrix before building the container. Before any registry
+push, the same image must pass the single-program HDC round trip, default HAP1
+HD1/HD2 replay and HDD1 diversity checks. Pull requests never publish. To run
+the same checks locally with the installed CLI and patched v3.2.0 decoder:
+
+```bash
+python3 scripts/check_decoder.py nrsc5/support/sample.xz
+```
+
+To inspect the artifacts manually:
 
 ```bash
 xz -dc nrsc5/support/sample.xz |

@@ -32,7 +32,10 @@ The decoder is pinned to
 small `HAP1` pipe protocol: each record identifies its zero-based HD program
 and carries little-endian, 44.1 kHz stereo PCM; SIG records provide the complete
 advertised audio-program set. The supervisor demultiplexes these records into
-bounded per-program pipes without decoding RF repeatedly. An explicit
+bounded per-program pipes without decoding RF repeatedly. While discovering
+programs it spools up to 1 MiB of PCM per program in memory, spilling larger
+backlogs to temporary storage. Each pipe writer drains its discovery audio
+before taking live frames from the bounded queue, including at EOF. An explicit
 `--program` continues to request upstream's self-describing streaming WAV.
 Diagnostic lines are drained concurrently, relayed to the terminal, and
 optionally normalized into versioned JSONL.

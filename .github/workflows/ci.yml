@@ -29,28 +29,8 @@ jobs:
       - run: python -m unittest discover -s tests -v
 
   container:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Build image
-        run: docker build --tag hdradio-cast:ci .
-      - name: Verify tools and dynamic libraries
-        run: |
-          docker run --rm hdradio-cast:ci doctor
-          docker run --rm --entrypoint sh hdradio-cast:ci -c \
-            'command -v rtl_test && ldd /usr/local/bin/nrsc5'
-      - name: Decode pinned upstream sample
-        timeout-minutes: 5
-        run: |
-          docker run --rm --entrypoint sh hdradio-cast:ci -c '
-            xz -dc /usr/src/nrsc5/support/sample.xz |
-              hdradio-cast receive --iq-input - --iq-format cu8 --program 0 \
-                --output /tmp/sample.ts \
-                --analysis-output /tmp/sample.hdc.ts \
-                --save-hdc /tmp/sample.hdc \
-                --metadata-jsonl /tmp/sample.jsonl &&
-            ffmpeg -v error -i /tmp/sample.ts -map 0:a:0 -f null - &&
-            hdradio-cast extract-hdc \
-              /tmp/sample.hdc.ts /tmp/recovered.hdc &&
-            cmp /tmp/sample.hdc /tmp/recovered.hdc
-          '
+    needs: test
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/docker-image.yml

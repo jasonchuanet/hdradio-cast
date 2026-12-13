@@ -16,6 +16,7 @@ import time
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase, skipUnless
+from unittest.mock import patch
 
 from hdradio_cast.analysis_transport import extract_hdc_from_mpegts
 from hdradio_cast.errors import PipelineError
@@ -268,6 +269,66 @@ def _fake_service_children(
     "ffmpeg and ffprobe are required for the media integration test",
 )
 class MediaPipelineTests(TestCase):
+    def test_fast_replay_drains_large_discovery_backlog_before_eof(self) -> None:
+        # Without a manifest, all 320 frames arrive during discovery. This
+        # exceeds both the 256-frame live queue and the in-memory spool limit.
+        with TemporaryDirectory() as directory_name:
+            directory = Path(directory_name)
+            decoder = directory / "nrsc5"
+            output = directory / "capture.ts"
+            decoder.write_text(
+                textwrap.dedent(f"""\
+                    #!{sys.executable}
+                    import sys
+
+                    if "--hdradio-cast-pcm-protocol" in sys.argv:
+                        print("HAP1")
+                        raise SystemExit
+
+                    frame = b"HAP1" + bytes((1, 0, 8, 0)) + bytes(4096)
+                    for _ in range(320):
+                        sys.stdout.buffer.write(frame)
+                    """),
+                encoding="utf-8",
+            )
+            decoder.chmod(decoder.stat().st_mode | stat.S_IXUSR)
+            subprocess.run(
+                [
+                    sys.executable, "-m", "hdradio_cast", "receive",
+                    "--iq-input", "-", "--iq-format", "cu8",
+                    "--nrsc5-binary", str(decoder), "--output", str(output),
+                ],
+                stdin=subprocess.DEVNULL,
+                check=True,
+                timeout=20,
+            )
+            # Decoded sample count must include the entire backlog. AAC adds
+            # encoder priming and possibly a final padded frame.
+            pcm = subprocess.check_output(
+                ["ffmpeg", "-v", "error", "-i", str(output), "-f", "s16le", "-"],
+                timeout=10,
+            )
+            self.assertGreaterEqual(len(pcm), 320 * 4096)
+            self.assertLessEqual(len(pcm), 322 * 4096)
+
+    def test_metadata_open_failure_does_not_launch_decoder(self) -> None:
+        with TemporaryDirectory() as directory_name:
+            directory = Path(directory_name)
+            config = ReceiveConfig(
+                89.1,
+                nrsc5_binary=sys.executable,
+                output=str(directory / "capture.ts"),
+                metadata_jsonl=str(directory / "events.jsonl"),
+            )
+            with (
+                patch("hdradio_cast.pipeline._require_all_program_support"),
+                patch("hdradio_cast.pipeline.EventSink.__enter__", side_effect=OSError),
+                patch("hdradio_cast.pipeline.subprocess.Popen") as launch,
+                self.assertRaises(OSError),
+            ):
+                run_receive(config)
+            launch.assert_not_called()
+
     def test_default_publishes_every_discovered_program(self) -> None:
         with TemporaryDirectory() as directory_name:
             directory = Path(directory_name)
